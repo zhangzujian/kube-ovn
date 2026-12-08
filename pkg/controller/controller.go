@@ -82,12 +82,16 @@ type Controller struct {
 	bnpNamePrioMap   map[string]int32
 	priorityMapMutex sync.RWMutex
 
-	OVNNbClient ovs.NbClient
-	OVNSbClient ovs.SbClient
+	OVNNbClient         ovs.NbClient
+	OVNSbClient         ovs.SbClient
+	distributedICClient *ovs.LegacyClient
 	// OVNNbTables and OVNSbTables expose the generic table seam to reconcile
 	// code while the legacy client interfaces remain unchanged.
 	OVNNbTables table.Provider
 	OVNSbTables table.Provider
+
+	// Serialize subnet-scoped DHCP row lookup/create/update in this local NB.
+	distributedDHCPOptionsMu sync.Mutex
 
 	// ExternalGatewayType define external gateway type, centralized
 	ExternalGatewayType string
@@ -221,6 +225,7 @@ type Controller struct {
 	updateVirtualIPQueue      workqueue.TypedRateLimitingInterface[string]
 	updateVirtualParentsQueue workqueue.TypedRateLimitingInterface[string]
 	delVirtualIPQueue         workqueue.TypedRateLimitingInterface[*kubeovnv1.Vip]
+	virtualIPKeyMutex         keymutex.KeyMutex
 
 	iptablesEipsLister     kubeovnlister.IptablesEIPLister
 	iptablesEipSynced      cache.InformerSynced
@@ -645,6 +650,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		updateVirtualIPQueue:      newTypedRateLimitingQueue[string]("UpdateVirtualIP", nil),
 		updateVirtualParentsQueue: newTypedRateLimitingQueue[string]("UpdateVirtualParents", nil),
 		delVirtualIPQueue:         newTypedRateLimitingQueue[*kubeovnv1.Vip]("DeleteVirtualIP", nil),
+		virtualIPKeyMutex:         keymutex.NewHashed(numKeyLocks),
 
 		iptablesEipsLister:     iptablesEipInformer.Lister(),
 		iptablesEipSynced:      iptablesEipInformer.Informer().HasSynced,
@@ -818,6 +824,13 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 	}
 	controller.OVNSbClient = sbClient
 	controller.OVNSbTables = sbClient
+	if err := controller.validateDistributedNB(); err != nil {
+		util.LogFatalAndExit(err, "invalid distributed NB identity")
+	}
+	if config.EnableDistributedSharedSubnet {
+		controller.distributedICClient = ovs.NewLegacyClient(config.OvnTimeout)
+		controller.distributedICClient.OvnICNbAddress = config.OvnICNbAddr
+	}
 	if config.ACLSampling.Enabled {
 		controller.reconcileACLSampling()
 	} else {
@@ -1359,8 +1372,10 @@ func (c *Controller) run(ctx context.Context, startRuntime RuntimeStarter) {
 		util.LogFatalAndExit(err, "failed to initialize node routes")
 	}
 
-	if err := c.reconcileIPSubnetLabels(context.Background()); err != nil {
-		util.LogFatalAndExit(err, "failed to reconcile IP subnet labels")
+	if c.ownsGlobalState() {
+		if err := c.reconcileIPSubnetLabels(context.Background()); err != nil {
+			util.LogFatalAndExit(err, "failed to reconcile IP subnet labels")
+		}
 	}
 
 	if !controllerRuntimeSubnetWriterEnabled(c.config) {
@@ -1690,13 +1705,15 @@ func (c *Controller) startWorkers(ctx context.Context) {
 		}
 	}
 
-	// The worker is always started: with the gateway nftable gates off it must still drain Services
-	// and records this feature programmed before the gates were turned off. The handler only acts on
-	// leftovers in that mode. Service informer startup Adds replay every live or finalizing Service,
-	// and the record replay below covers an orphaned record whose Service is already gone.
-	go wait.Until(runWorker("add/update gateway nftable lb service", c.addOrUpdateGwNftableLbSvcQueue, c.handleAddOrUpdateGwNftableLbService), time.Second, ctx.Done())
-	if err := c.enqueueGwNftableLbSvcRecordOwners(); err != nil {
-		klog.Errorf("failed to replay nftable lb accounting records at startup: %v", err)
+	if !c.isDistributedSharedSubnetEnabled() {
+		// The worker is always started: with the gateway nftable gates off it must still drain Services
+		// and records this feature programmed before the gates were turned off. The handler only acts on
+		// leftovers in that mode. Service informer startup Adds replay every live or finalizing Service,
+		// and the record replay below covers an orphaned record whose Service is already gone.
+		go wait.Until(runWorker("add/update gateway nftable lb service", c.addOrUpdateGwNftableLbSvcQueue, c.handleAddOrUpdateGwNftableLbService), time.Second, ctx.Done())
+		if err := c.enqueueGwNftableLbSvcRecordOwners(); err != nil {
+			klog.Errorf("failed to replay nftable lb accounting records at startup: %v", err)
+		}
 	}
 
 	// TODO: Consolidate the OVN LB workers below, including the WorkerNum-scaled workers,
@@ -1770,7 +1787,7 @@ func (c *Controller) startWorkers(ctx context.Context) {
 		}
 	}
 
-	if c.config.EnableEipSnat {
+	if c.config.EnableEipSnat && !c.isDistributedSharedSubnetEnabled() {
 		go wait.Until(func() {
 			// init l3 about the default vpc external lrp binding to the gw chassis
 			c.resyncExternalGateway()
@@ -1918,16 +1935,18 @@ func (c *Controller) initResourceOnce() {
 		util.LogFatalAndExit(err, "failed to sync security group")
 	}
 
-	if err := c.syncVpcNatGatewayCR(); err != nil {
-		util.LogFatalAndExit(err, "failed to sync crd vpc nat gateways")
-	}
+	if !c.isDistributedSharedSubnetEnabled() {
+		if err := c.syncVpcNatGatewayCR(); err != nil {
+			util.LogFatalAndExit(err, "failed to sync crd vpc nat gateways")
+		}
 
-	if err := c.initVpcNatGw(); err != nil {
-		util.LogFatalAndExit(err, "failed to initialize vpc nat gateways")
-	}
-	if c.config.EnableOvnLB {
-		if err := c.initVpcDNSConfig(); err != nil {
-			util.LogFatalAndExit(err, "failed to initialize vpc-dns")
+		if err := c.initVpcNatGw(); err != nil {
+			util.LogFatalAndExit(err, "failed to initialize vpc nat gateways")
+		}
+		if c.config.EnableOvnLB {
+			if err := c.initVpcDNSConfig(); err != nil {
+				util.LogFatalAndExit(err, "failed to initialize vpc-dns")
+			}
 		}
 	}
 

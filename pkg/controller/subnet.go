@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/controller/distributed"
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -639,25 +641,26 @@ func (c *Controller) getSubnetMTU(subnet *kubeovnv1.Subnet) (int, error) {
 }
 
 func (c *Controller) updateSubnetDHCPOption(ctx context.Context, subnet *kubeovnv1.Subnet, needRouter bool) error {
-	mtu, err := c.getSubnetMTU(subnet)
-	if err != nil {
-		return err
-	}
-
-	vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
-	if err != nil {
-		klog.Errorf("failed to get subnet's vpc '%s', %v", subnet.Spec.Vpc, err)
-		return err
-	}
-
 	var routerPortNames []string
-	if needRouter {
-		routerPortNames = append(routerPortNames, fmt.Sprintf("%s-%s", vpc.Status.Router, subnet.Name))
+	var vpc *kubeovnv1.Vpc
+	var err error
+	if c.ownsGlobalState() {
+		vpc, err = c.vpcsLister.Get(subnet.Spec.Vpc)
+		if err != nil {
+			klog.Errorf("failed to get subnet's vpc '%s', %v", subnet.Spec.Vpc, err)
+			return err
+		}
+		if needRouter {
+			routerPortNames = append(routerPortNames, fmt.Sprintf("%s-%s", vpc.Status.Router, subnet.Name))
+		}
 	}
-	dhcpOptionsUUIDs, err := c.OVNNbClient.UpdateDHCPOptions(subnet, mtu, routerPortNames...)
+	dhcpOptionsUUIDs, err := c.reconcileSubnetDHCPRows(subnet, routerPortNames...)
 	if err != nil {
-		klog.Errorf("failed to update DHCP and RA options for switch %s: %v", subnet.Name, err)
+		klog.Errorf("failed to update dhcp options for switch %s, %v", subnet.Name, err)
 		return err
+	}
+	if !c.ownsGlobalState() {
+		return nil
 	}
 
 	if subnet.Status.DHCPv4OptionsUUID != dhcpOptionsUUIDs.DHCPv4OptionsUUID || subnet.Status.DHCPv6OptionsUUID != dhcpOptionsUUIDs.DHCPv6OptionsUUID {
@@ -688,6 +691,9 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		}
 		klog.Error(err)
 		return c.recordSubnetKeyError(key, "GetSubnetFailed", err)
+	}
+	if !c.ownsGlobalState() {
+		return c.reconcileDistributedFollowerSubnet(cachedSubnet.DeepCopy())
 	}
 	return c.reconcileSubnetObject(context.Background(), cachedSubnet)
 }
@@ -821,6 +827,9 @@ func (c *Controller) RecoverSubnetRuntime(ctx context.Context, _ *kubeovnv1.Subn
 func (c *Controller) reconcileSubnetObject(ctx context.Context, cachedSubnet *kubeovnv1.Subnet) error {
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
+	}
+	if !c.ownsGlobalState() {
+		return c.reconcileDistributedFollowerSubnet(cachedSubnet.DeepCopy())
 	}
 	klog.V(3).Infof("handle add or update subnet %s", cachedSubnet.Name)
 	subnet, err := c.formatSubnetWithContext(ctx, cachedSubnet)
@@ -976,10 +985,17 @@ func (c *Controller) prepareOvnSubnet(ctx context.Context, subnet *kubeovnv1.Sub
 			klog.Errorf("failed to check subnet %s, %v", subnet.Name, err)
 			return err
 		}
-		// create or update logical switch
-		if err := c.OVNNbClient.CreateLogicalSwitch(subnet.Name, vpc.Status.Router, subnet.Spec.CIDRBlock, gateway, gatewayMAC, needRouter, randomAllocateGW); err != nil {
-			klog.Errorf("create logical switch %s: %v", subnet.Name, err)
-			return err
+		if c.config.EnableDistributedSharedSubnet {
+			if err := c.prepareDistributedSubnet(subnet, vpc, gateway, gatewayMAC, needRouter); err != nil {
+				klog.Errorf("prepare distributed subnet %s: %v", subnet.Name, err)
+				return err
+			}
+		} else {
+			// create or update logical switch
+			if err := c.OVNNbClient.CreateLogicalSwitch(subnet.Name, vpc.Status.Router, subnet.Spec.CIDRBlock, gateway, gatewayMAC, needRouter, randomAllocateGW); err != nil {
+				klog.Errorf("create logical switch %s: %v", subnet.Name, err)
+				return err
+			}
 		}
 		return nil
 	}(); err != nil {
@@ -1009,6 +1025,53 @@ func (c *Controller) prepareOvnSubnet(ctx context.Context, subnet *kubeovnv1.Sub
 		return nil, err
 	}
 	return vpc, nil
+}
+
+func (c *Controller) prepareDistributedSubnet(subnet *kubeovnv1.Subnet, vpc *kubeovnv1.Vpc, gateway, gatewayMAC string, needRouter bool) error {
+	if !needsDistributedTransitSwitch(subnet) {
+		return fmt.Errorf("distributed subnet %q must be an OVN overlay with a CIDR", subnet.Name)
+	}
+	zone := c.config.DistributedZone
+	vpcUID := cmp.Or(string(vpc.UID), vpc.Name)
+	// The owner checks conflicts across the VPC before calling this function. Render
+	// only the normalized Subnet being reconciled so an incomplete peer cannot
+	// block this Subnet or cause us to write an unvalidated transit switch.
+	plan, err := distributed.BuildPlan(distributed.Request{
+		VPCUID:       vpcUID,
+		RouterName:   vpc.Status.Router,
+		GatewayOwner: c.config.DistributedGatewayOwner,
+		Zones:        []string{zone},
+		Subnets: []distributed.Subnet{{
+			Name:       subnet.Name,
+			VPCUID:     vpcUID,
+			SubnetUID:  cmp.Or(string(subnet.UID), subnet.Name),
+			CIDR:       subnet.Spec.CIDRBlock,
+			GatewayIP:  gateway,
+			GatewayMAC: gatewayMAC,
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	if c.ownsGlobalState() {
+		if c.distributedICClient == nil {
+			return errors.New("distributed interconnect client is not initialized")
+		}
+		clusterUID, err := c.distributedClusterUID()
+		if err != nil {
+			return err
+		}
+		subnetPlan := plan.Subnets[0]
+		if err := c.distributedICClient.EnsureTransitSwitch(subnetPlan.TransitSwitchName, subnetPlan.CIDR, clusterUID); err != nil {
+			return err
+		}
+		if err := c.OVNNbClient.CreateLogicalSwitch(subnet.Name, vpc.Status.Router, subnet.Spec.CIDRBlock, gateway, gatewayMAC, needRouter, false); err != nil {
+			return err
+		}
+	} else if err := c.OVNNbClient.CreateBareLogicalSwitch(subnet.Name); err != nil {
+		return err
+	}
+	return distributed.RenderZone(c.OVNNbClient, plan, zone)
 }
 
 func (c *Controller) updateSubnetLoadBalancers(subnet *kubeovnv1.Subnet, vpc *kubeovnv1.Vpc) error {
@@ -1110,6 +1173,9 @@ func (c *Controller) reconcileSubnetBaseACLsWithContext(ctx context.Context, sub
 	}
 	switch {
 	case subnet.Spec.Routed:
+		if !c.ownsGlobalState() {
+			return nil
+		}
 		gateway := subnet.Spec.Gateway
 		if subnet.Status.U2OInterconnectionIP != "" && subnet.Spec.U2OInterconnection {
 			gateway = subnet.Status.U2OInterconnectionIP
@@ -1213,6 +1279,9 @@ func (c *Controller) handleDeleteLogicalSwitchWithContext(ctx context.Context, k
 }
 
 func (c *Controller) handleDeleteSubnet(subnet *kubeovnv1.Subnet) (err error) {
+	if !c.ownsGlobalState() {
+		return c.handleDeleteLogicalSwitch(subnet.Name)
+	}
 	return c.handleDeleteSubnetWithContext(context.Background(), subnet)
 }
 
@@ -1372,6 +1441,12 @@ func (c *Controller) reconcileSubnetWithContext(ctx context.Context, subnet *kub
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
 	}
+	if c.config.EnableDistributedSharedSubnet {
+		if c.ownsGlobalState() {
+			return c.reconcileNamespaces(subnet)
+		}
+		return nil
+	}
 	if err := c.reconcileNamespaces(subnet); err != nil {
 		klog.Errorf("reconcile namespaces for subnet %s failed, %v", subnet.Name, err)
 		return err
@@ -1516,8 +1591,7 @@ func (c *Controller) syncVirtualPort(key string) error {
 			}
 		}
 
-		// logical switch port has no valid vip
-		if len(virtualParents) == 0 {
+		if len(virtualParents) == 0 && !c.isDistributedSharedSubnetEnabled() {
 			continue
 		}
 
